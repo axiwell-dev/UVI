@@ -1,0 +1,492 @@
+From 547a825d109aa160e7dee6c78c0f1507e842ed35 Mon Sep 17 00:00:00 2001
+From: Piko <piko@local>
+Date: Thu, 17 Dec 2026 20:59:18 +0000
+Subject: [PATCH] Add isolated edit-proposal flow for Shion IDE panel (issue #1
+ Piko lot)
+
+---
+ tests/test_edit_proposal.py | 137 ++++++++++++++++++++++
+ uvi_assistant.py            | 218 ++++++++++++++++++++++++++++++++++++
+ uvi_core.py                 |  76 +++++++++++++
+ 3 files changed, 431 insertions(+)
+ create mode 100644 tests/test_edit_proposal.py
+ create mode 100644 uvi_assistant.py
+
+diff --git a/tests/test_edit_proposal.py b/tests/test_edit_proposal.py
+new file mode 100644
+index 0000000..290fe2f
+--- /dev/null
++++ b/tests/test_edit_proposal.py
+@@ -0,0 +1,137 @@
++"""Lot Piko (issue #1) : proposition d'edition de l'assistant dans
++l'editeur -- apercu (diff), confirmation humaine obligatoire, refus si
++le document a change, annulation (undo) en une unite.
++
++Contrat model-independent : ces tests ne branchent aucun modele, juste
++des reponses texte simulees, comme le ferait Shion ou tout autre backend.
++"""
++import pytest
++
++import uvi_assistant as A
++
++BASE = "@UVI\nx = 1\n! x\n"
++RESPONSE = "Voici la correction :\n```uvi\n@UVI\nx = 2\n! x\n```"
++
++
++class FakeEditor:
++    """Widget Text minimal : get/delete/insert + undo par separateurs,
++    comme Tk avec autoseparators coupe pendant l'application."""
++
++    def __init__(self, text):
++        self._text = text
++        self._undo_stack = []
++        self._unit_start = None
++        self.autoseparators = True
++
++    def get(self, start, end):
++        assert start == "1.0"
++        return self._text[:-1] if end == "end-1c" and self._text.endswith("\n") \
++            else self._text
++
++    def delete(self, start, end):
++        self._text = ""
++
++    def insert(self, index, text):
++        self._text += text
++
++    def edit_separator(self):
++        if self._unit_start is None:
++            self._unit_start = self._text
++        else:
++            if self._unit_start != self._text:
++                self._undo_stack.append(self._unit_start)
++            self._unit_start = None
++
++    def edit_undo(self):
++        self._text = self._undo_stack.pop()
++
++    def cget(self, option):
++        assert option == "autoseparators"
++        return self.autoseparators
++
++    def config(self, **kwargs):
++        if "autoseparators" in kwargs:
++            self.autoseparators = kwargs["autoseparators"]
++
++
++def _proposal(base=BASE, response=RESPONSE):
++    proposal = A.make_proposal("main.uvi", base, response)
++    assert proposal is not None
++    return proposal
++
++
++# 1. Apercu : diff lisible avant toute ecriture ----------------------------
++
++def test_preview_diff_shows_change_without_writing():
++    editor = FakeEditor(BASE)
++    proposal = _proposal()
++    assert "-x = 1" in proposal.diff
++    assert "+x = 2" in proposal.diff
++    assert proposal.changed_lines == 2
++    assert not proposal.is_noop
++    # Rien n'a ete ecrit dans l'editeur par la seule proposition.
++    assert A.editor_text(editor) == BASE.rstrip("\n")
++
++
++def test_no_code_block_or_identical_code_means_no_proposal():
++    assert A.make_proposal("main.uvi", BASE, "Bonne question !") is None
++    assert A.make_proposal(
++        "main.uvi", BASE, "```uvi\n@UVI\nx = 1\n! x\n```") is None
++
++
++def test_proposed_code_validated_by_v7_parser_review():
++    ok, _ = A.validate_uvi_syntax("@UVI\nx = 2\n! x\n")
++    assert ok
++    ok, message = A.validate_uvi_syntax("@UVI\n@SYNTAX INDENT\n~ 1 ->\n")
++    assert not ok and message
++
++
++# 2. Confirmation humaine obligatoire ---------------------------------------
++
++def test_apply_without_human_confirmation_is_refused():
++    editor = FakeEditor(BASE)
++    proposal = _proposal(base=A.editor_text(editor))
++    with pytest.raises(PermissionError):
++        A.apply_to_editor(proposal, editor, approved=False)
++    assert A.editor_text(editor) == BASE.rstrip("\n")
++    with pytest.raises(PermissionError):
++        A.apply_proposal(proposal, A.editor_text(editor), approved=False)
++
++
++def test_apply_with_confirmation_writes_proposed_text():
++    editor = FakeEditor(BASE)
++    proposal = _proposal(base=A.editor_text(editor))
++    new_text = A.apply_to_editor(proposal, editor, approved=True)
++    assert "x = 2" in new_text
++    assert "x = 2" in A.editor_text(editor)
++
++
++# 3. Refus si le document a change -------------------------------------------
++
++def test_stale_document_is_refused_and_preserved():
++    editor = FakeEditor(BASE)
++    proposal = _proposal(base=A.editor_text(editor))
++    # L'utilisateur continue de taper apres la proposition.
++    editor._text = "@UVI\nx = 99\n! x\n"
++    with pytest.raises(A.StaleProposalError):
++        A.apply_to_editor(proposal, editor, approved=True)
++    assert "x = 99" in A.editor_text(editor)
++
++
++# 4. Undo : une seule unite d'annulation --------------------------------------
++
++def test_apply_is_one_undo_unit():
++    editor = FakeEditor(BASE)
++    proposal = _proposal(base=A.editor_text(editor))
++    A.apply_to_editor(proposal, editor, approved=True)
++    assert "x = 2" in A.editor_text(editor)
++    assert editor.autoseparators is True  # reglage restaure
++    editor.edit_undo()
++    assert A.editor_text(editor) == BASE.rstrip("\n")
++    assert editor._undo_stack == []  # une seule unite, pas deux
++
++
++def test_editor_context_read_side():
++    ctx = A.build_editor_context("jeu.uvi", BASE, selection="! x",
++                                 diagnostics="[ERREUR] test", max_chars=1000)
++    assert "jeu.uvi" in ctx and "[Selection" in ctx and "[Erreurs" in ctx
+diff --git a/uvi_assistant.py b/uvi_assistant.py
+new file mode 100644
+index 0000000..93827c5
+--- /dev/null
++++ b/uvi_assistant.py
+@@ -0,0 +1,218 @@
++"""uvi_assistant.py -- coeur "assistant IDE" de Shion, sans interface graphique.
++
++Objectif (lot Piko, issue #1, branche uvi/v7-dev) : donner a l'assistant integre a l'IDE UVI la capacite
++de LIRE le code de l'editeur et de PROPOSER des modifications, sans jamais
++ecrire directement dans le tampon de l'utilisateur.
++
++Le contrat de securite est volontairement simple et testable :
++
++1. Le modele repond en texte (eventuellement avec un bloc ```uvi ... ```).
++2. `make_proposal` transforme cette reponse en `EditProposal` : texte
++   actuel (base), texte propose, empreinte SHA-256 de la base, et diff
++   unifie lisible par un humain.
++3. L'IDE affiche le diff et demande confirmation. Rien n'est applique
++   sans `approved=True` explicite (`apply_proposal` leve sinon).
++4. Si l'utilisateur a modifie le tampon entre la proposition et
++   l'approbation, l'empreinte ne correspond plus et l'application est
++   refusee (base perimee) plutot que d'ecraser son travail.
++
++Ce module ne depend ni de Tkinter ni du modele : l'IDE de bureau
++(uvi_core.py), l'app mobile et les tests partagent exactement la meme
++logique. La validation syntaxique UVI est injectable (`validator`) pour
++eviter un import circulaire avec uvi_engine ; `validate_uvi_syntax`
++fournit l'implementation par defaut via le vrai parseur, en import
++paresseux.
++"""
++from __future__ import annotations
++
++import difflib
++import hashlib
++import re
++from dataclasses import dataclass
++from typing import Callable, List, Optional, Tuple
++
++_CODE_BLOCK_RE = re.compile(r"```([A-Za-z0-9_+-]*)\n(.*?)```", re.DOTALL)
++
++
++def _sha256(text: str) -> str:
++    return hashlib.sha256(text.encode("utf-8")).hexdigest()
++
++
++def extract_code_blocks(response: str) -> List[Tuple[str, str]]:
++    """Retourne [(langage, code), ...] pour chaque bloc Markdown ```."""
++    return [(lang.lower(), code.rstrip("\n")) for lang, code in _CODE_BLOCK_RE.findall(response or "")]
++
++
++def extract_proposed_code(response: str) -> Optional[str]:
++    """Extrait le code propose par le modele, ou None s'il n'y en a pas.
++
++    Preference : premier bloc etiquete `uvi`, sinon premier bloc sans
++    etiquette, sinon premier bloc tout court. Une reponse sans bloc de
++    code est une reponse de discussion, pas une proposition d'edition --
++    on ne devine jamais du code dans de la prose."""
++    blocks = extract_code_blocks(response)
++    if not blocks:
++        return None
++    for wanted in ("uvi", ""):
++        for lang, code in blocks:
++            if lang == wanted and code.strip():
++                return code
++    for _lang, code in blocks:
++        if code.strip():
++            return code
++    return None
++
++
++@dataclass(frozen=True)
++class EditProposal:
++    filename: str
++    base_text: str
++    proposed_text: str
++    base_sha256: str
++
++    @property
++    def is_noop(self) -> bool:
++        return self.base_text == self.proposed_text
++
++    @property
++    def diff(self) -> str:
++        """Diff unifie base -> propose, pret a afficher pour relecture."""
++        return "\n".join(difflib.unified_diff(
++            self.base_text.splitlines(),
++            self.proposed_text.splitlines(),
++            fromfile=self.filename + " (actuel)",
++            tofile=self.filename + " (proposition Shion)",
++            lineterm="",
++        ))
++
++    @property
++    def changed_lines(self) -> int:
++        return sum(1 for line in self.diff.splitlines()
++                   if line.startswith(("+", "-")) and not line.startswith(("+++", "---")))
++
++
++class StaleProposalError(ValueError):
++    """La base a change depuis la proposition : appliquer ecraserait du travail."""
++
++
++def make_proposal(filename: str, current_text: str, model_response: str) -> Optional[EditProposal]:
++    """Construit une proposition depuis une reponse du modele.
++
++    Retourne None si la reponse ne contient pas de bloc de code, ou si le
++    code propose est identique au texte actuel (rien a appliquer)."""
++    proposed = extract_proposed_code(model_response)
++    if proposed is None:
++        return None
++    if not proposed.endswith("\n"):
++        proposed += "\n"
++    base = current_text or ""
++    if proposed == base:
++        return None
++    return EditProposal(filename=filename or "main.uvi", base_text=base,
++                        proposed_text=proposed, base_sha256=_sha256(base))
++
++
++def apply_proposal(proposal: EditProposal, current_text: str, *, approved: bool) -> str:
++    """Retourne le nouveau texte du tampon, ou leve.
++
++    `approved` doit etre True : c'est la confirmation explicite de
++    l'utilisateur apres lecture du diff. Aucun chemin de code ne doit
++    appeler ceci avec approved=True automatiquement."""
++    if not approved:
++        raise PermissionError("Proposition Shion non approuvee : application refusee.")
++    if _sha256(current_text or "") != proposal.base_sha256:
++        raise StaleProposalError(
++            "Le code a change depuis la proposition Shion ; "
++            "demandez une nouvelle proposition avant d'appliquer.")
++    return proposal.proposed_text
++
++
++def validate_uvi_syntax(code: str) -> Tuple[bool, str]:
++    """Valide du code UVI sans l'executer. Retourne (ok, message).
++
++    Sur uvi/v7-dev, `shion.assistant.inspect_uvi` est la revue
++    parser-grounded de reference (UnknownNode = issue) : on la reutilise
++    plutot que de re-parser differemment. Repli : parseur direct."""
++    try:
++        from shion.assistant import inspect_uvi
++        review = inspect_uvi(code or "")
++        if review.issues:
++            return False, "; ".join(review.issues)
++        return True, ""
++    except Exception:
++        pass
++    try:
++        import uvi_engine as engine
++        parser = engine.UVIParser(engine.UVILexer())
++        nodes = parser.parse_program((code or "").splitlines())
++        for node in nodes or []:
++            if type(node).__name__ == "UnknownNode":
++                return False, "instruction non reconnue: %r" % getattr(node, "raw", "")
++        return True, ""
++    except Exception as e:
++        return False, str(e)
++
++
++def editor_text(editor) -> str:
++    """Texte actuel d'un widget Text (ou compatible), sans le \n final
++    que Tk ajoute toujours (index end-1c)."""
++    try:
++        return editor.get("1.0", "end-1c")
++    except Exception:
++        return editor.get("1.0", "end").rstrip("\n")
++
++
++def apply_to_editor(proposal: EditProposal, editor, *, approved: bool) -> str:
++    """Applique une proposition approuvee dans l'editeur, en UNE unite
++    d'annulation (undo) : autoseparators coupe pendant delete+insert,
++    edit_separator avant/apres. Refuse sans approbation explicite et si
++    le document a change depuis la proposition (base perimee)."""
++    current = editor_text(editor)
++    # apply_proposal leve PermissionError / StaleProposalError si besoin.
++    new_text = apply_proposal(proposal, current, approved=approved)
++    config = getattr(editor, "config", None)
++    previous = None
++    if callable(config):
++        try:
++            previous = editor.cget("autoseparators")
++            config(autoseparators=False)
++        except Exception:
++            previous = None
++    try:
++        if hasattr(editor, "edit_separator"):
++            editor.edit_separator()
++        editor.delete("1.0", "end")
++        editor.insert("1.0", new_text)
++        if hasattr(editor, "edit_separator"):
++            editor.edit_separator()
++    finally:
++        if previous is not None:
++            try:
++                config(autoseparators=previous)
++            except Exception:
++                pass
++    return new_text
++
++
++def build_editor_context(filename: str, code: str, *, selection: str = "",
++                         diagnostics: str = "", max_chars: int = 6000) -> str:
++    """Contexte 'lecture' envoye au modele : fichier, code, selection, erreurs.
++
++    Tronque le code au centre (debut + fin conserves) plutot qu'a la fin
++    seulement : pour un long script, la fin contient souvent le point
++    d'entree que l'assistant doit voir."""
++    code = code or ""
++    if len(code) > max_chars:
++        half = max_chars // 2
++        code = code[:half] + "\n... (milieu tronque) ...\n" + code[-half:]
++    parts = ["[Fichier ouvert dans l'IDE UVI : %s]" % (filename or "main.uvi"),
++             "```uvi\n%s\n```" % code]
++    if selection.strip():
++        parts.append("[Selection de l'utilisateur]\n```uvi\n%s\n```" % selection.strip())
++    if diagnostics.strip():
++        parts.append("[Erreurs / sortie recente]\n%s" % diagnostics.strip())
++    return "\n\n".join(parts)
++
++
++# Type du validateur injectable (voir docstring du module).
++Validator = Callable[[str], Tuple[bool, str]]
+diff --git a/uvi_core.py b/uvi_core.py
+index 7655132..70f492e 100644
+--- a/uvi_core.py
++++ b/uvi_core.py
+@@ -29,6 +29,7 @@ import tempfile
+ import urllib.request
+ import urllib.error
+ import uvi_auth
++import uvi_assistant
+ import uvi_updater
+ from uvi_syntax import editor_diagnostic_line, editor_script_lines, source_header_lines
+ from uvi_host import vm_host_callbacks
+@@ -4567,6 +4568,21 @@ class UVIIDE:
+         self.btn_shion_send.pack(side=tk.RIGHT, padx=(8, 0), ipady=4)
+         self.frame_shion_panneau = cadre
+ 
++        # --- proposition d'edition (lot Piko, issue #1) ----------------
++        # Le modele ne touche jamais l'editeur : sa reponse peut devenir
++        # une proposition (diff), appliquee uniquement apres confirmation
++        # explicite, refusee si le document a change, annulable (undo).
++        # Voir uvi_assistant.py + tests/test_edit_proposal.py.
++        self._proposition_shion = None
++        self.btn_appliquer_proposition = tk.Button(
++            cadre, text="APPLIQUER LA PROPOSITION DE SHION…",
++            bg=T.PANNEAU, fg=T.TEXTE_FAIBLE, relief=tk.FLAT, bd=0,
++            highlightthickness=0, font=("Segoe UI", 8, "bold"),
++            cursor="hand2", state=tk.DISABLED,
++            command=self._appliquer_proposition_shion,
++        )
++        self.btn_appliquer_proposition.pack(fill=tk.X, padx=12, pady=(0, 10))
++
+         # --- actions rapides ----------------------------------------
+         # Elles ne font qu'assembler un prompt autour du code de l'éditeur.
+         # C'est modeste, et c'est justement ce qui manquait : SHION savait
+@@ -5352,6 +5368,8 @@ class UVIIDE:
+                         self.shion_avatar.react("ERROR_OCCURRED")
+                 else:
+                     self._chat_append(prefixe, reponse, "assistant", entete=nom_repondeur + " :")
++                    if prefixe == "shion":
++                        self._detecter_proposition_shion(reponse)
+                     if getattr(self, "shion_avatar", None) is not None:
+                         self.shion_avatar.react("USER_MESSAGE_RECEIVED")
+                 saisie.config(state=tk.NORMAL)
+@@ -5378,6 +5396,64 @@ class UVIIDE:
+     def _shion_send_message(self):
+         self._chat_send("shion", self.engine.llm_client_prioritaire(), "SHION")
+ 
++    def _detecter_proposition_shion(self, reponse):
++        """Transforme une reponse Shion contenant un bloc ```uvi en
++        proposition d'edition relisible. N'ecrit rien dans l'editeur."""
++        actuel = uvi_assistant.editor_text(self.editor)
++        chemin = getattr(self, "_chemin_disque_courant", None)
++        nom = os.path.basename(chemin) if chemin else "main.uvi"
++        proposition = uvi_assistant.make_proposal(nom, actuel, reponse or "")
++        bouton = getattr(self, "btn_appliquer_proposition", None)
++        if proposition is None:
++            self._proposition_shion = None
++            if bouton is not None:
++                bouton.config(state=tk.DISABLED,
++                              text="APPLIQUER LA PROPOSITION DE SHION…")
++            return
++        ok, erreur = uvi_assistant.validate_uvi_syntax(proposition.proposed_text)
++        if not ok:
++            self._proposition_shion = None
++            if bouton is not None:
++                bouton.config(state=tk.DISABLED,
++                              text="APPLIQUER LA PROPOSITION DE SHION…")
++            self.log("Proposition Shion refusee (syntaxe) : %s" % erreur, "err")
++            return
++        self._proposition_shion = proposition
++        if bouton is not None:
++            bouton.config(
++                state=tk.NORMAL,
++                text="APPLIQUER LA PROPOSITION (%d ligne(s) modifiee(s))…"
++                     % proposition.changed_lines)
++        self.log("Shion propose une modification : cliquez "
++                 "« APPLIQUER LA PROPOSITION » pour voir le diff et confirmer.",
++                 "sys")
++
++    def _appliquer_proposition_shion(self):
++        proposition = getattr(self, "_proposition_shion", None)
++        if proposition is None:
++            return
++        diff = proposition.diff
++        if len(diff) > 4000:
++            diff = diff[:4000] + "\n... (diff tronque)"
++        if not messagebox.askyesno(
++                "Appliquer la proposition de Shion ?",
++                diff + "\n\nAppliquer ? (Ctrl+Z pour annuler)"):
++            return
++        try:
++            uvi_assistant.apply_to_editor(
++                proposition, self.editor, approved=True)
++        except uvi_assistant.StaleProposalError as e:
++            messagebox.showwarning("Proposition perimee", str(e))
++            self._proposition_shion = None
++            self.btn_appliquer_proposition.config(
++                state=tk.DISABLED, text="APPLIQUER LA PROPOSITION DE SHION…")
++            return
++        self._proposition_shion = None
++        self.btn_appliquer_proposition.config(
++            state=tk.DISABLED, text="APPLIQUER LA PROPOSITION DE SHION…")
++        self._update_line_numbers()
++        self.log("Proposition Shion appliquee (Ctrl+Z pour annuler).", "ok")
++
+     def _shion_reset_conversation(self):
+         if self.engine.shion_client is not None:
+             self.engine.shion_client.reset_history()
+-- 
+2.43.0
+
